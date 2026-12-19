@@ -1,0 +1,13 @@
+# Logs
+*.log
+
+# Arquivos temporarios de editores
+*.swp
+*.swo
+*~
+
+# VS Code
+.vscode/
+
+# Arquivos de backup
+*.bak
