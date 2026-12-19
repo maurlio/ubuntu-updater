@@ -7,6 +7,9 @@ readonly SCRIPT_NAME="${0##*/}"
 
 DRY_RUN=0
 
+readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/updater.lock"
+readonly APT_OPTS=(-o DPkg::Lock::Timeout=60)
+
 # --- Mensagens ---
 
 info() { printf '[info] %s\n' "$*"; }
@@ -29,6 +32,24 @@ Opções:
     --simulate  mostra o que seria feito, sem alterar o sistema
     -h, --help  mostra esta mensagem
 EOF
+}
+
+# -- Helpers ---
+
+# Executa um comando ou exibe em modo de simulação
+run() {
+    if (( DRY_RUN )); then
+        info "simulação: $*"
+        return 0
+    fi
+    "$@"
+}
+
+# Faz uma pergunta do tipo sim/não. O padrão é "não", inclusive quando não há um terminal
+confirm() {
+    local answer
+    read -r -p "$1 [s/N] " answer || return 1
+    [[ "$answer" =~ ^[sS]$ ]]
 }
 
 # --- Tratamento de erros ---
@@ -79,6 +100,70 @@ check_ubuntu() {
     info "sistema: Ubuntu ${version:-desconhecido}"
 }
 
+check_sudo() {
+    if (( DRY_RUN )); then
+        return 0
+    fi
+
+    info "solicitando permissão de administrador"
+    sudo -v || die "não foi possível obter permissão de administrador"
+}
+
+acquire_lock() {
+    exec 9>"$LOCK_FILE" || die "não foi possível criar o arquivo de lock: $LOCK_FILE"
+    flock -n 9 || die "outra instância do script já está em execução"
+}
+
+# --- APT ---
+
+# Realiza uma atualização (full-upgrade) apenas quando é seguro, ou quando o usuário confirma as remoções.
+upgrade_held_packages() {
+    if (( DRY_RUN )); then
+        info "simulação: verificaria pacotes retidos com apt-get -s full-upgrade"
+        return 0
+    fi
+
+    local sim
+    local -a installs removals
+    sim="$(apt-get -s full-upgrade)" || return 1
+    mapfile -t installs < <(awk '/^Inst /{print $2}' <<<"$sim")
+    mapfile -t removals < <(awk '/^Remv /{print $2}' <<<"$sim")
+
+    if (( ${#installs[@]} == 0 && ${#removals[@]} == 0 )); then
+        ok "apt: nenhum pacote pendente"
+        return 0
+    fi
+
+    if (( ${#removals[@]} > 0 )); then
+        info "apt: o full-upgrade instalaria ou atualizaria:"
+        printf '  %s\n' "${installs[@]}"
+    fi
+
+    if (( ${#removals[@]} > 0 )); then
+        warn "apt: o full-upgrade REMOVERIA:"
+        printf '  %s\n' "${removals[@]}" >&2
+        if ! confirm "apt: aplicar o full-upgrade com essas remoções?"; then
+            warn "apt: full-upgrade não aplicado"
+            return 0
+        fi
+    fi
+
+    run sudo apt-get "${APT_OPTS[@]}" -y full-upgrade || return 1
+}
+
+update_apt() {
+    info "apt: atualizando a lista de pacotes"
+    run sudo apt-get "${APT_OPTS[@]}" update || return 1
+
+    info "apt: verificando dependências"
+    run sudo apt-get "${APT_OPTS[@]}" check || return 1
+
+    info "apt: atualizando os pacotes instalados"
+    run sudo apt-get "${APT_OPTS[@]}" -y upgrade || return 1
+
+    upgrade_held_packages || return 1
+}
+
 # --- Main ---
 
 main() {
@@ -90,7 +175,11 @@ main() {
         info "modo simulação: nenhuma alteração será feita"
     fi
 
-    ok "verificações iniciais concluídas"
+    check_sudo
+    acquire_lock
+
+    update_apt || die "falha no apt; nenhuma outra etapa foi executada"
+    ok "apt concluído"
 }
 
 main "$@"
