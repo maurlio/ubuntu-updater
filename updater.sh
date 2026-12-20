@@ -10,6 +10,9 @@ DRY_RUN=0
 readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/updater.lock"
 readonly APT_OPTS=(-o DPkg::Lock::Timeout=60)
 
+STEPS=()
+declare -A RESULT=()
+
 # --- Mensagens ---
 
 info() { printf '[info] %s\n' "$*"; }
@@ -50,6 +53,21 @@ confirm() {
     local answer
     read -r -p "$1 [s/N] " answer || return 1
     [[ "$answer" =~ ^[sS]$ ]]
+}
+
+# Registra o status final de uma etapa: ok, ignorado ou falha
+record() {
+    STEPS+=("$1")
+    RESULT["$1"]="$2"
+}
+
+# Exito se pelo menos uma etapa falhou
+any_failed() {
+    local step
+    for step in "${STEPS[@]}"; do
+        [[ "${RESULT[$step]}" == "failed" ]] && return 0
+    done
+    return 1
 }
 
 # --- Tratamento de erros ---
@@ -164,6 +182,30 @@ update_apt() {
     upgrade_held_packages || return 1
 }
 
+update_snap() {
+    if ! command -v snap >/dev/null 2>&1; then
+        warn "snap: não instalado, ignorando"
+        record snap skipped
+        return 0
+    fi
+
+    if (( DRY_RUN )); then
+        info "simulação: atualizações snap disponíveis:"
+        snap refresh --list || warn "snap: não foi possível listar as atualizações"
+        record snap ok
+        return 0
+    fi
+
+    info "snap: atualizando os aplicativos"
+    if sudo snap refresh; then
+        ok "snap concluído"
+        record snap ok
+    else
+        err "snap: falha na atualização"
+        record snap failed
+    fi
+}
+
 # --- Main ---
 
 main() {
@@ -180,6 +222,14 @@ main() {
 
     update_apt || die "falha no apt; nenhuma outra etapa foi executada"
     ok "apt concluído"
+
+    update_snap
+
+    if any_failed; then
+        die "concluído com falhas"
+    fi
+
+    ok "atualização concluída"
 }
 
 main "$@"
